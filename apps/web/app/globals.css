@@ -1,0 +1,215 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --background: #ffffff;
+  --foreground: #0f172a;
+  --page-bg: #f8fafc;
+  --ink: #0f172a;
+  --accent: #e30613; /* TechStop Red */
+  --accent-dark: #be123c;
+  --muted: #f1f5f9;
+  --border: #e2e8f0;
+  
+  /* Mood Colors - Light Mode */
+  --mood-sky: #f0f9ff;
+  --mood-rose: #fff1f2;
+  --mood-amber: #fffbeb;
+  --mood-emerald: #ecfdf5;
+  --mood-violet: #f5f3ff;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-accent: var(--accent);
+  --color-accent-dark: var(--accent-dark);
+  --color-muted: var(--muted);
+  --color-border: var(--border);
+  --color-mood-sky: var(--mood-sky);
+  --color-mood-rose: var(--mood-rose);
+  --color-mood-amber: var(--mood-amber);
+  --color-mood-emerald: var(--mood-emerald);
+  --color-mood-violet: var(--mood-violet);
+  
+  --font-sans: var(--font-plus-jakarta), var(--font-inter), sans-serif;
+  --font-serif: var(--font-playfair), var(--font-lora), serif;
+  
+  --animate-marquee: marquee 30s linear infinite;
+  @keyframes marquee {
+    from { transform: translateX(0); }
+    to { transform: translateX(-50%); }
+  }
+}
+
+
+
+:root[data-theme="dark"] {
+  --background: #11131c; /* Deep obsidian card background */
+  --foreground: #f8fafc;
+  --page-bg: #07080c;    /* Deep space black page background */
+  --ink: #f8fafc;
+  --accent: #ff2430; /* Glowing Electric Red */
+  --accent-dark: #be123c;
+  --muted: #1a1c28;      /* Secondary dark widget background */
+  --border: #232738;     /* Sleek border separation */
+  
+  /* Mood Colors - Dark Mode */
+  --mood-rose: #3a151b;
+  --mood-sky: #0d283d;
+  --mood-amber: #3e2b00;
+  --mood-emerald: #083c27;
+  --mood-violet: #2b174d;
+}
+
+:root[data-theme="light"] {
+  --background: #ffffff;
+  --foreground: #0f172a;
+  --page-bg: #f8fafc;
+  --ink: #0f172a;
+  --accent: #e30613; /* TechStop Red */
+  --accent-dark: #be123c;
+  --muted: #f1f5f9;
+  --border: #e2e8f0;
+  
+  /* Mood Colors - Light Mode */
+  --mood-sky: #f0f9ff;
+  --mood-rose: #fff1f2;
+  --mood-amber: #fffbeb;
+  --mood-emerald: #ecfdf5;
+  --mood-violet: #f5f3ff;
+}
+
+html body .bg-white {
+  background-color: var(--background);
+}
+html body .bg-zinc-50 {
+  background-color: var(--muted);
+}
+html body .text-zinc-950 {
+  color: var(--foreground);
+}
+html body .text-zinc-900 {
+  color: var(--foreground);
+}
+html body .border-zinc-100 {
+  border-color: var(--border);
+}
+html body .border-zinc-200 {
+  border-color: var(--border);
+}
+
+.bg-image-light,
+[class*="bg-[#f5f5f7]"],
+div[class*="bg-zinc-100"]:has(img) {
+  isolation: isolate !important;
+  background-color: #f5f5f7 !important;
+}
+
+/* Dark theme style overrides */
+html[data-theme="dark"] body {
+  /* Hover colors in dark mode: highlight to white instead of turning black/invisible */
+  .hover\:text-black:hover,
+  .hover\:text-zinc-950:hover,
+  .group:hover .group-hover\:text-black,
+  .group:hover .group-hover\:text-zinc-950 {
+    color: #ffffff !important;
+  }
+
+  /* Hover borders in dark mode */
+  .hover\:border-black:hover,
+  .group:hover .group-hover\:border-black {
+    border-color: #ffffff !important;
+  }
+
+  /* Hover backgrounds in dark mode */
+  .hover\:bg-black:hover,
+  .group:hover .group-hover\:bg-black {
+    background-color: #ffffff !important;
+    color: #000000 !important;
+  }
+
+  /* Hardcoded layout background and text colors */
+  .text-black {
+    color: var(--foreground) !important;
+  }
+  
+  .bg-\[\#f8f8f8\] {
+    background-color: var(--page-bg) !important;
+  }
+
+  [class*="bg-[#f0f2f5]/40"] {
+    background-color: rgba(26, 28, 40, 0.4) !important;
+  }
+
+  [class*="bg-[#e4ecf9]"] {
+    background-color: #1e293b !important;
+    color: #f1f5f9 !important;
+    
+    span, p {
+      color: #cbd5e1 !important;
+    }
+  }
+
+  [class*="bg-[#fcf3dc]"] {
+    background-color: #3f2d12 !important;
+    color: #fef3c7 !important;
+    
+    span, p {
+      color: #fde68a !important;
+    }
+  }
+
+  [class*="bg-[#eef8f3]"] {
+    background-color: #0b2512 !important;
+    border-color: rgba(195, 235, 78, 0.15) !important;
+    
+    .text-emerald-900 {
+      color: #a7f3d0 !important;
+    }
+    
+    .text-emerald-700\/70 {
+      color: #34d399 !important;
+    }
+    
+    .bg-white\/50 {
+      background-color: rgba(255, 255, 255, 0.05) !important;
+    }
+  }
+}
+
+@layer utilities {
+  .scrollbar-hide {
+    -ms-overflow-style: none;  /* IE and Edge */
+    scrollbar-width: none;  /* Firefox */
+  }
+  .scrollbar-hide::-webkit-scrollbar {
+    display: none; /* Chrome, Safari and Opera */
+  }
+}
+
+body {
+  background: var(--page-bg);
+  color: var(--foreground);
+  font-family: var(--font-sans), system-ui, sans-serif;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Ensure form controls are legible in dark mode */
+html body input,
+html body textarea,
+html body select {
+  color: var(--foreground) !important;
+}
+
+html body input::placeholder,
+html body textarea::placeholder {
+  color: #94a3b8 !important; /* light slate-400 */
+}
+
+html[data-theme="dark"] body input::placeholder,
+html[data-theme="dark"] body textarea::placeholder {
+  color: #64748b !important; /* dark slate-500 */
+}

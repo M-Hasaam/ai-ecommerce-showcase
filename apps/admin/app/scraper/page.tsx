@@ -1,0 +1,776 @@
+"use client";
+
+import { useEffect, useState, useCallback, useRef } from "react";
+import { useRouter } from "next/navigation";
+import { scraperApi, healthApi, type ScrapedPriceRow, type ScraperStats, type ScraperRun } from "../../lib/api";
+import { Play, RefreshCw, Search, TrendingUp, CheckCircle2, AlertCircle, Clock, XCircle, Loader2, Zap } from "lucide-react";
+
+function fmt(v: number | null) {
+  return v !== null ? `£${v.toFixed(0)}` : <span className="text-zinc-300">—</span>;
+}
+
+function StatCard({ label, value, sub }: { label: string; value: string | number; sub?: string }) {
+  return (
+    <div className="bg-white rounded-2xl border border-zinc-100 shadow-sm p-5">
+      <p className="text-xs font-bold uppercase tracking-widest text-zinc-400 mb-1">{label}</p>
+      <p className="text-3xl font-bold tracking-tight">{value}</p>
+      {sub && <p className="text-xs text-zinc-400 mt-1">{sub}</p>}
+    </div>
+  );
+}
+
+function RunStatusBadge({ status }: { status: ScraperRun["status"] }) {
+  if (status === "COMPLETED") return (
+    <span className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-700 bg-emerald-50 px-2.5 py-1 rounded-lg">
+      <CheckCircle2 className="h-3 w-3" /> Completed
+    </span>
+  );
+  if (status === "FAILED") return (
+    <span className="inline-flex items-center gap-1.5 text-xs font-bold text-red-700 bg-red-50 px-2.5 py-1 rounded-lg">
+      <XCircle className="h-3 w-3" /> Failed
+    </span>
+  );
+  return (
+    <span className="inline-flex items-center gap-1.5 text-xs font-bold text-blue-700 bg-blue-50 px-2.5 py-1 rounded-lg">
+      <Loader2 className="h-3 w-3 animate-spin" /> Running
+    </span>
+  );
+}
+
+function duration(start: string, end: string | null) {
+  if (!end) return "—";
+  const secs = Math.round((new Date(end).getTime() - new Date(start).getTime()) / 1000);
+  if (secs < 60) return `${secs}s`;
+  const m = Math.floor(secs / 60), s = secs % 60;
+  return `${m}m ${s}s`;
+}
+
+function fmtTime(iso: string) {
+  const d = new Date(iso);
+  return d.toLocaleString("en-GB", { day: "numeric", month: "short", year: "2-digit", hour: "2-digit", minute: "2-digit" });
+}
+
+const SCRAPER_ENABLED = process.env.NEXT_PUBLIC_SCRAPER_ENABLED === "true";
+
+function hoursToForm(h: number): { val: string; unit: "hours" | "days" | "weeks" } {
+  if (h >= 168 && h % 168 === 0) return { val: String(h / 168), unit: "weeks" };
+  if (h >= 24  && h % 24  === 0) return { val: String(h / 24),  unit: "days" };
+  return { val: String(h || 1), unit: "hours" };
+}
+
+function formToHours(val: string, unit: string): number {
+  const n = Math.max(1, parseInt(val) || 1);
+  if (unit === "weeks") return n * 168;
+  if (unit === "days")  return n * 24;
+  return n;
+}
+
+function humanizeHours(h: number): string {
+  if (h >= 168 && h % 168 === 0) { const w = h / 168; return `${w} week${w > 1 ? "s" : ""}`; }
+  if (h >= 24  && h % 24  === 0) { const d = h / 24;  return `${d} day${d  > 1 ? "s" : ""}`; }
+  return `${h} hour${h > 1 ? "s" : ""}`;
+}
+
+export default function ScraperPage() {
+  const router = useRouter();
+  const [stats, setStats] = useState<ScraperStats | null>(null);
+  const [runs, setRuns] = useState<ScraperRun[]>([]);
+  const [allRows, setAllRows] = useState<ScrapedPriceRow[]>([]);
+  const [search, setSearch] = useState("");
+  const [searchInput, setSearchInput] = useState("");
+  const [catalogPage, setCatalogPage] = useState(1);
+  const CATALOG_PAGE_SIZE = 50;
+  const [loadingTable, setLoadingTable] = useState(false);
+  const [refreshingTable, setRefreshingTable] = useState(false);
+  const tableHasData = useRef(false);
+  const prevRunsRef  = useRef<ScraperRun[]>([]);
+  const [running, setRunning] = useState(false);
+  const [runMsg, setRunMsg] = useState("");
+  const [stopping, setStopping] = useState(false);
+  const [stopMsg, setStopMsg] = useState("");
+  const [scrapingKey, setScrapingKey] = useState<string | null>(null);
+  const [scrapeRowResult, setScrapeRowResult] = useState<{ key: string; ok: boolean } | null>(null);
+  const scrapeIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const [cleaning, setCleaning] = useState(false);
+  const [cleanMsg, setCleanMsg] = useState("");
+  const [serviceOnline, setServiceOnline] = useState<boolean | null>(null);
+  const [scheduleHours, setScheduleHours] = useState<number | null>(null);
+  const [scheduleInputVal, setScheduleInputVal] = useState("1");
+  const [scheduleUnit, setScheduleUnit] = useState<"hours" | "days" | "weeks">("hours");
+  const [savingSchedule, setSavingSchedule] = useState(false);
+  const [scheduleMsg, setScheduleMsg] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const loadStats = useCallback(() => {
+    scraperApi.stats().then(setStats).catch(() => {});
+  }, []);
+
+  const loadSchedule = useCallback(() => {
+    scraperApi.getSchedule().then(r => {
+      setScheduleHours(r.hours);
+      if (r.hours > 0) {
+        const { val, unit } = hoursToForm(r.hours);
+        setScheduleInputVal(val);
+        setScheduleUnit(unit);
+      }
+    }).catch(() => {});
+  }, []);
+
+  const checkServiceHealth = useCallback(() => {
+    healthApi.check()
+      .then(h => setServiceOnline(h.scraper))
+      .catch(() => setServiceOnline(false));
+  }, []);
+
+  const loadRuns = useCallback(() => {
+    scraperApi.runs(20).then(setRuns).catch(() => {});
+  }, []);
+
+  const loadPrices = useCallback(() => {
+    if (!tableHasData.current) {
+      setLoadingTable(true);
+    } else {
+      setRefreshingTable(true);
+    }
+    // Load all rows at once so we can split catalog vs others client-side
+    scraperApi.prices(1, 2000, search || undefined)
+      .then(r => {
+        setAllRows(r.items);
+        tableHasData.current = true;
+      })
+      .catch(() => {})
+      .finally(() => { setLoadingTable(false); setRefreshingTable(false); });
+  }, [search]);
+
+  useEffect(() => {
+    if (!SCRAPER_ENABLED) { router.replace("/"); return; }
+    loadStats();
+    loadRuns();
+    loadSchedule();
+    // checkServiceHealth is called by the polling interval (every 8/30s).
+    // Calling it immediately on mount pings the scraper service while it may
+    // be mid-run and busy, which can cause the Docker health check to fail and
+    // trigger a container restart.
+  }, [loadStats, loadRuns, loadSchedule, router]);
+
+  useEffect(() => {
+    if (!SCRAPER_ENABLED) return;
+    // Reset so the spinner shows when page or search changes
+    tableHasData.current = false;
+    loadPrices();
+  }, [loadPrices]);
+
+  // Detect full-run completion → refresh the price table exactly once.
+  // This avoids calling loadPrices() on every poll tick (which re-fetches
+  // 2000 rows and causes the whole table to re-render/flicker).
+  useEffect(() => {
+    if (!SCRAPER_ENABLED) return;
+    const wasRunning = prevRunsRef.current.some(r => r.status === "RUNNING");
+    const isRunning  = runs.some(r => r.status === "RUNNING");
+    if (wasRunning && !isRunning) {
+      loadPrices(); // run just finished — refresh table once
+    }
+    prevRunsRef.current = runs;
+  }, [runs, loadPrices]);
+
+  // Auto-poll: 8s while a run is active, 30s when idle.
+  // Health check runs less often (every 3rd tick) to avoid stressing the
+  // scraper service while it is mid-run.
+  const pollCountRef = useRef(0);
+  useEffect(() => {
+    if (!SCRAPER_ENABLED) return;
+    const isRunning = runs.some(r => r.status === "RUNNING");
+    const tick = () => {
+      pollCountRef.current += 1;
+      loadStats();
+      loadRuns();
+      if (pollCountRef.current % 3 === 0) checkServiceHealth();
+    };
+    const id = setInterval(tick, isRunning ? 8_000 : 30_000);
+    return () => clearInterval(id);
+  }, [runs, loadStats, loadRuns, checkServiceHealth]);
+
+  // Cleanup per-row scrape interval on unmount
+  useEffect(() => {
+    return () => { if (scrapeIntervalRef.current) clearInterval(scrapeIntervalRef.current); };
+  }, []);
+
+  if (!SCRAPER_ENABLED) return null;
+
+  async function handleRunScraper() {
+    setRunning(true);
+    setRunMsg("");
+    try {
+      const res = await scraperApi.run();
+      setRunMsg(res.message);
+      if (res.ok) {
+        setTimeout(() => { loadStats(); loadRuns(); loadPrices(); }, 3000);
+      }
+    } catch (e: any) {
+      setRunMsg(e.message ?? "Failed to start scraper");
+    } finally {
+      setRunning(false);
+    }
+  }
+
+  async function handleStop() {
+    setStopping(true);
+    setStopMsg("");
+    try {
+      const res = await scraperApi.stop();
+      setStopMsg(res.message);
+      setTimeout(() => { loadRuns(); loadStats(); }, 2000);
+    } catch (e: any) {
+      setStopMsg(e.message ?? "Failed to stop scraper");
+    } finally {
+      setStopping(false);
+      setTimeout(() => setStopMsg(""), 5000);
+    }
+  }
+
+  async function handleCleanup() {
+    setCleaning(true);
+    setCleanMsg("");
+    try {
+      const res = await scraperApi.cleanup();
+      setCleanMsg(`Cleaned ${res.cleaned} stuck run${res.cleaned !== 1 ? "s" : ""}.`);
+      loadRuns();
+    } catch (e: any) {
+      setCleanMsg(e.message ?? "Cleanup failed");
+    } finally {
+      setCleaning(false);
+    }
+  }
+
+  async function handleSaveSchedule(hoursOverride?: number) {
+    const hours = hoursOverride ?? formToHours(scheduleInputVal, scheduleUnit);
+    setSavingSchedule(true);
+    setScheduleMsg(null);
+    try {
+      await scraperApi.setSchedule(hours);
+      setScheduleHours(hours);
+      setScheduleMsg({
+        ok: true,
+        text: hours === 0 ? "Auto-run disabled." : `Saved — runs every ${humanizeHours(hours)}.`,
+      });
+    } catch (e: any) {
+      setScheduleMsg({ ok: false, text: e.message ?? "Failed to save schedule." });
+    } finally {
+      setSavingSchedule(false);
+      setTimeout(() => setScheduleMsg(null), 4000);
+    }
+  }
+
+  function applyFreshPrices(fresh: ScrapedPriceRow[]) {
+    if (!fresh.length) return;
+    setAllRows(prev => {
+      const freshById = new Map(fresh.map(r => [r.id, r]));
+      const updated = prev.map(r => freshById.get(r.id) ?? r);
+      const existingIds = new Set(prev.map(r => r.id));
+      const newRows = fresh.filter(f => !existingIds.has(f.id));
+      return [...updated, ...newRows];
+    });
+  }
+
+  async function handleScrapeRow(brand: string, model: string) {
+    const key = `${brand}|${model}`;
+    const startedAt = Date.now();
+
+    setScrapingKey(key);
+    setScrapeRowResult(null);
+
+    // Snapshot current variant ids — used to detect when ALL known variants are fresh
+    let watchIds: string[] = [];
+    try {
+      const current = await scraperApi.devicePrices(brand, model);
+      watchIds = current.map(r => r.id);
+    } catch {}
+
+    // Trigger background scrape (returns in ~2s, actual scraping happens async in scraper service)
+    scraperApi.scrapeDevice(brand, model).catch(() => {});
+
+    // Poll every 3s — update rows live and detect completion via scrapedAt timestamps
+    if (scrapeIntervalRef.current) clearInterval(scrapeIntervalRef.current);
+    scrapeIntervalRef.current = setInterval(async () => {
+      try {
+        const fresh = await scraperApi.devicePrices(brand, model);
+        if (fresh.length > 0) {
+          applyFreshPrices(fresh);
+
+          const freshMap = new Map(fresh.map(r => [r.id, r]));
+          // "Done" = every variant we saw before scraping now has scrapedAt >= startedAt
+          // (falls back to checking all returned rows if device had no prior rows)
+          const allDone = watchIds.length > 0
+            ? watchIds.every(id => {
+                const row = freshMap.get(id);
+                return row && new Date(row.scrapedAt).getTime() >= startedAt;
+              })
+            : fresh.every(r => new Date(r.scrapedAt).getTime() >= startedAt);
+
+          if (allDone) {
+            clearInterval(scrapeIntervalRef.current!);
+            scrapeIntervalRef.current = null;
+            setScrapingKey(null);
+            setScrapeRowResult({ key, ok: true });
+            loadStats();
+            setTimeout(() => setScrapeRowResult(r => r?.key === key ? null : r), 3000);
+            return;
+          }
+        }
+      } catch {}
+
+      // Timeout after 2 minutes
+      if (Date.now() - startedAt > 120_000) {
+        clearInterval(scrapeIntervalRef.current!);
+        scrapeIntervalRef.current = null;
+        setScrapingKey(null);
+        setScrapeRowResult({ key, ok: false });
+        setTimeout(() => setScrapeRowResult(r => r?.key === key ? null : r), 3000);
+      }
+    }, 3000);
+  }
+
+  function handleSearch(e: React.FormEvent) {
+    e.preventDefault();
+    setSearch(searchInput);
+    setCatalogPage(1);
+  }
+
+  const coverage = stats && stats.total > 0
+    ? Math.round((stats.withMarketPrice / stats.total) * 100)
+    : 0;
+
+  const catalogRows = allRows.filter(r => r.storage !== "");
+  const otherRows   = allRows.filter(r => r.storage === "");
+  const catalogPages = Math.max(1, Math.ceil(catalogRows.length / CATALOG_PAGE_SIZE));
+  const pagedCatalog = catalogRows.slice((catalogPage - 1) * CATALOG_PAGE_SIZE, catalogPage * CATALOG_PAGE_SIZE);
+
+  const renderPriceRow = (row: ScrapedPriceRow) => {
+    const key = `${row.brand}|${row.model}`;
+    const isLoading = scrapingKey === key;
+    const result = scrapeRowResult?.key === key ? scrapeRowResult : null;
+    return (
+      <tr key={row.id} className="hover:bg-zinc-50 transition-colors">
+        <td className="px-6 py-3.5 font-bold text-black whitespace-nowrap">{row.brand} {row.model}</td>
+        <td className="px-6 py-3.5 text-zinc-500 whitespace-nowrap">{row.storage || "—"}</td>
+        <td className="px-6 py-3.5 font-mono text-zinc-700">{fmt(row.cexSellPrice)}</td>
+        <td className="px-6 py-3.5 font-mono text-zinc-500">{fmt(row.cexCashPrice)}</td>
+        <td className="px-6 py-3.5 font-mono text-zinc-500">{fmt(row.cexExchangePrice)}</td>
+        <td className="px-6 py-3.5 font-mono text-zinc-700">{fmt(row.envirofonePrice)}</td>
+        <td className="px-6 py-3.5">
+          {row.marketPrice !== null ? (
+            <span className="inline-flex items-center gap-1.5 font-bold font-mono text-emerald-700 bg-emerald-50 px-2.5 py-1 rounded-lg text-xs">
+              £{row.marketPrice.toFixed(0)}
+            </span>
+          ) : (
+            <span className="text-zinc-300 text-xs font-medium">No data</span>
+          )}
+        </td>
+        <td className="px-6 py-3.5">
+          <span className="flex items-center gap-1.5 text-xs text-zinc-400 whitespace-nowrap">
+            <Clock className="h-3 w-3" />
+            {fmtTime(row.scrapedAt)}
+          </span>
+        </td>
+        <td className="px-6 py-3.5 whitespace-nowrap">
+          {isLoading ? (
+            <span className="inline-flex items-center gap-1.5 text-xs font-bold text-blue-600 bg-blue-50 px-2.5 py-1 rounded-lg">
+              <Loader2 className="h-3 w-3 animate-spin" /> Scraping…
+            </span>
+          ) : result ? (
+            <span className={`inline-flex items-center gap-1.5 text-xs font-bold px-2.5 py-1 rounded-lg ${result.ok ? "text-emerald-700 bg-emerald-50" : "text-red-700 bg-red-50"}`}>
+              {result.ok ? <CheckCircle2 className="h-3 w-3" /> : <XCircle className="h-3 w-3" />}
+              {result.ok ? "Done" : "Failed"}
+            </span>
+          ) : (
+            <button
+              onClick={() => handleScrapeRow(row.brand, row.model)}
+              disabled={scrapingKey !== null}
+              className="inline-flex items-center gap-1.5 text-xs font-bold text-zinc-600 bg-zinc-100 hover:bg-zinc-200 px-2.5 py-1 rounded-lg transition-colors disabled:opacity-40"
+            >
+              <Zap className="h-3 w-3" /> Scrape
+            </button>
+          )}
+        </td>
+      </tr>
+    );
+  };
+
+  const priceTableHead = (
+    <thead>
+      <tr className="border-b border-zinc-100">
+        {["Device", "Storage", "CeX Sell", "CeX Cash", "CeX Exchange", "Envirofone", "Market Price", "Last Updated", ""].map(h => (
+          <th key={h} className="text-left text-[10px] font-bold uppercase tracking-widest text-zinc-400 px-6 py-3 whitespace-nowrap">{h}</th>
+        ))}
+      </tr>
+    </thead>
+  );
+
+  return (
+    <div className="min-h-screen bg-background p-8 space-y-8">
+      {/* Header */}
+      <div className="flex items-start justify-between">
+        <div>
+          <h1 className="text-3xl font-bold tracking-tight">Competitor Prices</h1>
+          <div className="flex items-center gap-3 mt-1">
+            <p className="text-sm text-zinc-500">
+              Scraped from CeX &amp; Envirofone.{scheduleHours ? ` Auto-runs every ${humanizeHours(scheduleHours)}.` : ""}
+            </p>
+            <span className={`inline-flex items-center gap-1.5 text-xs font-bold px-2.5 py-1 rounded-lg border shrink-0 ${
+              serviceOnline === true
+                ? "text-emerald-700 bg-emerald-50 border-emerald-200"
+                : serviceOnline === false
+                  ? "text-red-700 bg-red-50 border-red-200"
+                  : "text-zinc-500 bg-zinc-50 border-zinc-200"
+            }`}>
+              <span className={`h-1.5 w-1.5 rounded-full ${
+                serviceOnline === true ? "bg-emerald-500"
+                : serviceOnline === false ? "bg-red-500 animate-pulse"
+                : "bg-zinc-400"
+              }`} />
+              {serviceOnline === true ? "Scraper online"
+                : serviceOnline === false ? "Scraper offline"
+                : "Checking…"}
+            </span>
+          </div>
+        </div>
+        <button
+          onClick={handleRunScraper}
+          disabled={running}
+          className="flex items-center gap-2 h-11 px-6 rounded-2xl bg-black text-white text-sm font-bold hover:bg-zinc-800 transition-colors disabled:opacity-60"
+        >
+          {running
+            ? <><RefreshCw className="h-4 w-4 animate-spin" /> Running…</>
+            : <><Play className="h-4 w-4" /> Run Now</>}
+        </button>
+      </div>
+
+      {/* Run message */}
+      {runMsg && (
+        <div className={`flex items-center gap-3 rounded-2xl px-5 py-3 text-sm font-bold ${
+          runMsg.toLowerCase().includes("fail") || runMsg.toLowerCase().includes("error")
+            ? "bg-red-50 border border-red-100 text-red-700"
+            : "bg-emerald-50 border border-emerald-100 text-emerald-700"
+        }`}>
+          {runMsg.toLowerCase().includes("fail") ? <AlertCircle className="h-4 w-4 shrink-0" /> : <CheckCircle2 className="h-4 w-4 shrink-0" />}
+          {runMsg}
+          {!runMsg.toLowerCase().includes("fail") && <span className="font-normal text-emerald-600 ml-1">— prices will update in the background.</span>}
+        </div>
+      )}
+
+      {/* Auto-run Schedule */}
+      <div className="bg-white rounded-3xl border border-zinc-100 shadow-sm p-6">
+        <div className="flex items-center justify-between gap-4 flex-wrap">
+          <div>
+            <h2 className="font-bold text-base">Auto-run Schedule</h2>
+            <p className="text-xs text-zinc-400 mt-0.5">Run the scraper automatically in the background</p>
+          </div>
+          {/* Active status badge */}
+          {scheduleHours !== null && (
+            scheduleHours === 0 ? (
+              <span className="inline-flex items-center gap-1.5 text-xs font-bold px-3 py-1.5 rounded-xl bg-zinc-100 text-zinc-500">
+                <span className="h-1.5 w-1.5 rounded-full bg-zinc-400" />
+                Disabled
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 text-xs font-bold px-3 py-1.5 rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-200">
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                Running every {humanizeHours(scheduleHours)}
+              </span>
+            )
+          )}
+        </div>
+
+        <div className="mt-5 flex items-center gap-3 flex-wrap">
+          <span className="text-sm font-medium text-zinc-500 shrink-0">Run every</span>
+
+          <input
+            type="number"
+            min="1"
+            value={scheduleInputVal}
+            onChange={e => setScheduleInputVal(e.target.value)}
+            className="w-20 h-10 px-3 rounded-xl border-2 border-zinc-200 text-sm font-bold outline-none focus:border-emerald-500 transition-colors text-center"
+          />
+
+          <select
+            value={scheduleUnit}
+            onChange={e => setScheduleUnit(e.target.value as "hours" | "days" | "weeks")}
+            className="h-10 px-3 pr-8 rounded-xl border-2 border-zinc-200 text-sm font-bold outline-none focus:border-emerald-500 transition-colors bg-white appearance-none cursor-pointer"
+          >
+            <option value="hours">Hours</option>
+            <option value="days">Days</option>
+            <option value="weeks">Weeks</option>
+          </select>
+
+          <button
+            onClick={() => handleSaveSchedule()}
+            disabled={savingSchedule}
+            className="h-10 px-5 rounded-xl bg-emerald-600 text-white text-sm font-bold hover:bg-emerald-700 transition-colors disabled:opacity-60 flex items-center gap-2"
+          >
+            {savingSchedule ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}
+            Save
+          </button>
+
+          {scheduleHours !== null && scheduleHours > 0 && (
+            <button
+              onClick={() => handleSaveSchedule(0)}
+              disabled={savingSchedule}
+              className="h-10 px-4 rounded-xl border-2 border-zinc-200 text-sm font-bold text-zinc-500 hover:border-red-300 hover:text-red-600 transition-colors disabled:opacity-40"
+            >
+              Disable
+            </button>
+          )}
+
+          {scheduleMsg && (
+            <span className={`inline-flex items-center gap-1.5 text-xs font-bold px-3 py-1.5 rounded-xl ${
+              scheduleMsg.ok ? "bg-emerald-50 text-emerald-700" : "bg-red-50 text-red-700"
+            }`}>
+              {scheduleMsg.ok ? <CheckCircle2 className="h-3.5 w-3.5" /> : <AlertCircle className="h-3.5 w-3.5" />}
+              {scheduleMsg.text}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* Stats */}
+      {stats && (
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
+          <StatCard label="Total devices" value={stats.total} />
+          <StatCard label="With market price" value={stats.withMarketPrice} sub={`${coverage}% coverage`} />
+          <StatCard label="CeX" value={stats.withCex} sub={`${stats.total ? Math.round(stats.withCex / stats.total * 100) : 0}%`} />
+          <StatCard label="Envirofone" value={stats.withEnvirofone ?? 0} sub={`${stats.total ? Math.round((stats.withEnvirofone ?? 0) / stats.total * 100) : 0}%`} />
+          <StatCard
+            label="Last scraped"
+            value={stats.lastScrapedAt ? new Date(stats.lastScrapedAt).toLocaleDateString("en-GB", { day: "numeric", month: "short" }) : "Never"}
+            sub={stats.lastScrapedAt ? new Date(stats.lastScrapedAt).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" }) : undefined}
+          />
+        </div>
+      )}
+
+      {/* Run History */}
+      <div className="bg-white rounded-3xl border border-zinc-100 shadow-sm overflow-hidden">
+        <div className="flex items-center justify-between px-6 py-4 border-b border-zinc-100">
+          <div>
+            <h2 className="font-bold text-base">Run History</h2>
+            <p className="text-xs text-zinc-400 mt-0.5">Last 20 scraper executions</p>
+          </div>
+          <div className="flex items-center gap-3 flex-wrap">
+            {/* Stop button — only shown while a run is active */}
+            {runs.some(r => r.status === "RUNNING") && (
+              <button
+                onClick={handleStop}
+                disabled={stopping}
+                className="flex items-center gap-1.5 text-xs font-bold text-red-700 bg-red-50 border border-red-200 px-3 py-1.5 rounded-xl hover:bg-red-100 transition-colors disabled:opacity-50"
+              >
+                {stopping
+                  ? <><Loader2 className="h-3.5 w-3.5 animate-spin" /> Stopping…</>
+                  : <><XCircle className="h-3.5 w-3.5" /> Stop Scraper</>
+                }
+              </button>
+            )}
+            {stopMsg && (
+              <span className="text-xs font-bold text-zinc-500">{stopMsg}</span>
+            )}
+            {(() => {
+              const oneHourAgo = Date.now() - 1 * 60 * 60 * 1000;
+              const stuckCount = runs.filter(r => r.status === "RUNNING" && new Date(r.startedAt).getTime() < oneHourAgo).length;
+              return stuckCount > 0 ? (
+                <button onClick={handleCleanup} disabled={cleaning}
+                  className="flex items-center gap-1.5 text-xs font-bold text-amber-700 bg-amber-50 border border-amber-200 px-3 py-1.5 rounded-xl hover:bg-amber-100 transition-colors disabled:opacity-50">
+                  <AlertCircle className="h-3.5 w-3.5" />
+                  {cleaning ? "Cleaning…" : `${stuckCount} stuck — fix`}
+                </button>
+              ) : null;
+            })()}
+            {cleanMsg && <span className="text-xs font-bold text-emerald-600">{cleanMsg}</span>}
+            <button onClick={() => { loadRuns(); loadStats(); }} className="flex items-center gap-1.5 text-xs font-bold text-zinc-500 hover:text-black transition-colors">
+              <RefreshCw className="h-3.5 w-3.5" /> Refresh
+            </button>
+          </div>
+        </div>
+
+        {runs.length === 0 ? (
+          <div className="flex flex-col items-center justify-center py-12 text-center">
+            <Clock className="h-10 w-10 text-zinc-200 mb-3" />
+            <p className="font-bold text-zinc-500">No runs yet</p>
+            <p className="text-sm text-zinc-400">The scraper hasn&apos;t run yet. Click &quot;Run Now&quot; or wait for the hourly trigger.</p>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-zinc-100">
+                  {["Status", "Started", "Finished", "Duration", "Devices scraped", "Error"].map(h => (
+                    <th key={h} className="text-left text-[10px] font-bold uppercase tracking-widest text-zinc-400 px-6 py-3 whitespace-nowrap">{h}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-zinc-50">
+                {runs.map(run => (
+                  <tr key={run.id} className="hover:bg-zinc-50 transition-colors">
+                    <td className="px-6 py-3.5"><RunStatusBadge status={run.status} /></td>
+                    <td className="px-6 py-3.5 text-zinc-700 whitespace-nowrap font-medium">{fmtTime(run.startedAt)}</td>
+                    <td className="px-6 py-3.5 text-zinc-500 whitespace-nowrap">{run.finishedAt ? fmtTime(run.finishedAt) : <span className="text-zinc-300">—</span>}</td>
+                    <td className="px-6 py-3.5 text-zinc-500 font-mono">{duration(run.startedAt, run.finishedAt)}</td>
+                    <td className="px-6 py-3.5 min-w-[160px]">
+                      {run.status === "RUNNING" && run.totalCatalog != null && run.totalOthers != null ? (
+                        <div className="space-y-2">
+                          {/* Devices bar */}
+                          <div className="space-y-0.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[10px] font-bold text-zinc-500 uppercase tracking-wider">Devices</span>
+                              <span className="text-[10px] font-bold text-blue-600">
+                                {run.catalogProgress ?? 0} / {run.totalCatalog}
+                              </span>
+                            </div>
+                            <div className="w-full bg-zinc-100 rounded-full h-1.5 overflow-hidden">
+                              <div
+                                className="bg-blue-500 h-full rounded-full transition-all duration-500"
+                                style={{ width: `${Math.min(100, Math.round((run.catalogProgress ?? 0) / run.totalCatalog * 100))}%` }}
+                              />
+                            </div>
+                          </div>
+                          {/* Others bar */}
+                          <div className="space-y-0.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[10px] font-bold text-zinc-500 uppercase tracking-wider">Others</span>
+                              <span className="text-[10px] font-bold text-teal-600">
+                                {run.othersProgress ?? 0} / {run.totalOthers}
+                              </span>
+                            </div>
+                            <div className="w-full bg-zinc-100 rounded-full h-1.5 overflow-hidden">
+                              <div
+                                className="bg-teal-500 h-full rounded-full transition-all duration-500"
+                                style={{ width: `${Math.min(100, Math.round((run.othersProgress ?? 0) / (run.totalOthers || 1) * 100))}%` }}
+                              />
+                            </div>
+                          </div>
+                        </div>
+                      ) : run.totalScraped !== null ? (
+                        <span className="font-bold text-zinc-700">{run.totalScraped}</span>
+                      ) : (
+                        <span className="text-zinc-300">—</span>
+                      )}
+                    </td>
+                    <td className="px-6 py-3.5 text-xs max-w-70">
+                      {run.errorMessage
+                        ? <span className="text-red-500 truncate block cursor-help" title={run.errorMessage}>{run.errorMessage}</span>
+                        : <span className="text-zinc-300">—</span>}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* Search bar — shared across both tables */}
+      <form onSubmit={handleSearch} className="flex items-center gap-2 max-w-sm">
+        <div className="relative flex-1">
+          <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-zinc-400" />
+          <input
+            value={searchInput}
+            onChange={e => setSearchInput(e.target.value)}
+            placeholder="Search brand or model…"
+            className="w-full h-10 pl-9 pr-4 rounded-xl border-2 border-zinc-200 text-sm font-medium outline-none focus:border-black transition-colors bg-white"
+          />
+        </div>
+        <button type="submit" className="h-10 px-4 rounded-xl bg-black text-white text-sm font-bold hover:bg-zinc-800 transition-colors">
+          Search
+        </button>
+        {refreshingTable && (
+          <span className="flex items-center gap-1.5 text-[11px] text-zinc-400 font-medium ml-1">
+            <RefreshCw className="h-3 w-3 animate-spin" /> Updating…
+          </span>
+        )}
+      </form>
+
+      {/* Catalog Devices Table */}
+      <div className="bg-white rounded-3xl border border-zinc-100 shadow-sm overflow-hidden">
+        <div className="flex items-center justify-between px-6 py-4 border-b border-zinc-100">
+          <div>
+            <h2 className="font-bold text-base">Catalog Devices</h2>
+            <p className="text-xs text-zinc-400 mt-0.5">Phones, tablets, laptops &amp; consoles</p>
+          </div>
+          <p className="text-sm text-zinc-400 font-medium">{catalogRows.length} devices</p>
+        </div>
+
+        {loadingTable ? (
+          <div className="flex items-center justify-center py-20">
+            <div className="h-8 w-8 border-4 border-zinc-200 border-t-black rounded-full animate-spin" />
+          </div>
+        ) : catalogRows.length === 0 ? (
+          <div className="flex flex-col items-center justify-center py-16 text-center">
+            <TrendingUp className="h-10 w-10 text-zinc-200 mb-3" />
+            <p className="font-bold text-zinc-500">No catalog prices yet</p>
+            <p className="text-sm text-zinc-400">Click &quot;Run Now&quot; to scrape competitor prices.</p>
+          </div>
+        ) : (
+          <>
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                {priceTableHead}
+                <tbody className="divide-y divide-zinc-50">
+                  {pagedCatalog.map(renderPriceRow)}
+                </tbody>
+              </table>
+            </div>
+            {catalogPages > 1 && (
+              <div className="flex items-center justify-between px-6 py-4 border-t border-zinc-100">
+                <button
+                  onClick={() => setCatalogPage(p => Math.max(1, p - 1))}
+                  disabled={catalogPage === 1}
+                  className="h-9 px-4 rounded-xl border-2 border-zinc-200 text-sm font-bold hover:border-zinc-400 transition-colors disabled:opacity-40"
+                >
+                  Previous
+                </button>
+                <p className="text-sm text-zinc-500 font-medium">Page {catalogPage} of {catalogPages}</p>
+                <button
+                  onClick={() => setCatalogPage(p => Math.min(catalogPages, p + 1))}
+                  disabled={catalogPage === catalogPages}
+                  className="h-9 px-4 rounded-xl border-2 border-zinc-200 text-sm font-bold hover:border-zinc-400 transition-colors disabled:opacity-40"
+                >
+                  Next
+                </button>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+
+      {/* Other Products Table */}
+      {(otherRows.length > 0 || !loadingTable) && (
+        <div className="bg-white rounded-3xl border border-zinc-100 shadow-sm overflow-hidden">
+          <div className="flex items-center justify-between px-6 py-4 border-b border-zinc-100">
+            <div>
+              <h2 className="font-bold text-base">Other Products</h2>
+              <p className="text-xs text-zinc-400 mt-0.5">Accessories, cables, games &amp; more</p>
+            </div>
+            <p className="text-sm text-zinc-400 font-medium">{otherRows.length} items</p>
+          </div>
+
+          {loadingTable ? (
+            <div className="flex items-center justify-center py-16">
+              <div className="h-8 w-8 border-4 border-zinc-200 border-t-black rounded-full animate-spin" />
+            </div>
+          ) : otherRows.length === 0 ? (
+            <div className="flex flex-col items-center justify-center py-16 text-center">
+              <TrendingUp className="h-10 w-10 text-zinc-200 mb-3" />
+              <p className="font-bold text-zinc-500">No other product prices yet</p>
+              <p className="text-sm text-zinc-400">Run the scraper to fetch prices for accessories and other items.</p>
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                {priceTableHead}
+                <tbody className="divide-y divide-zinc-50">
+                  {otherRows.map(renderPriceRow)}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
